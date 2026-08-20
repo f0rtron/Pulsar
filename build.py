@@ -47,7 +47,7 @@ def download_ffmpeg():
     def _progress(count, block, total):
         done = count * block
         pct  = min(done / total * 100, 100) if total > 0 else 0
-        bar  = "█" * int(pct / 5) + "░" * (20 - int(pct / 5))
+        bar  = "=" * int(pct / 5) + "-" * (20 - int(pct / 5))
         print(f"\r  [{bar}] {pct:.0f}%  ({done // 1_000_000} MB)",
               end="", flush=True)
 
@@ -79,8 +79,8 @@ def build_exe():
     fp_exe  = str((BUNDLE_DIR / "ffprobe.exe").resolve())
     app_src = str(Path("pulsar.py").resolve())
 
-    if not Path(ff_exe).exists() or not Path(fp_exe).exists():
-        log("ERROR: bundled_ffmpeg/ffmpeg.exe or ffprobe.exe not found")
+    if not Path(ff_exe).exists():
+        log("ERROR: bundled_ffmpeg/ffmpeg.exe not found")
         sys.exit(1)
 
     cmd = [
@@ -89,13 +89,16 @@ def build_exe():
         "--windowed",
         f"--name={APP_NAME}",
         f"--add-binary={ff_exe};bundled_ffmpeg",
-        f"--add-binary={fp_exe};bundled_ffmpeg",
         "--hidden-import=yt_dlp",
         "--hidden-import=yt_dlp.extractor",
         "--hidden-import=yt_dlp.extractor.lazy_extractors",
         "--collect-all=yt_dlp",
-        app_src,
     ]
+
+    if Path(fp_exe).exists():
+        cmd.append(f"--add-binary={fp_exe};bundled_ffmpeg")
+
+    cmd.append(app_src)
 
     # Fix #2 — only add --icon if icon.ico actually exists
     icon_path = Path("icon.ico")
@@ -109,23 +112,23 @@ def build_exe():
     log(f"  {' '.join(cmd[:6])} …")
     result = subprocess.run(cmd)
     if result.returncode != 0:
-        log("PyInstaller failed — check output above")
+        log("PyInstaller failed - check output above")
         sys.exit(1)
 
     exe_path = DIST_DIR / f"{APP_NAME}.exe"
     if exe_path.exists():
         size_mb = exe_path.stat().st_size / 1_000_000
-        log(f"\n✓  Built:  {exe_path}  ({size_mb:.1f} MB)")
-        log("   Copy this single file to any Windows PC — no installs needed.")
+        log(f"\n[OK]  Built:  {exe_path}  ({size_mb:.1f} MB)")
+        log("   Copy this single file to any Windows PC - no installs needed.")
     else:
-        log("Build finished but exe not found — check PyInstaller output")
+        log("Build finished but exe not found - check PyInstaller output")
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def main():
     # Fix #1 — was printing "YTDLP Studio" here
-    print(f"\n══ {APP_NAME}  —  Portable EXE Builder ══\n")
+    print(f"\n== {APP_NAME}  --  Portable EXE Builder ==\n")
 
     if sys.platform != "win32":
         log("WARNING: This builds a Windows exe.")
@@ -136,7 +139,7 @@ def main():
         import PyInstaller
         log(f"PyInstaller {PyInstaller.__version__} found")
     except ImportError:
-        log("PyInstaller not found — installing…")
+        log("PyInstaller not found - installing...")
         subprocess.run(
             [sys.executable, "-m", "pip", "install", "pyinstaller"], check=True)
 
