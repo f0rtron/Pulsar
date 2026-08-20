@@ -41,8 +41,17 @@ def _meipass_ffmpeg() -> str:
     base = getattr(sys, "_MEIPASS", None)
     if base:
         p = Path(base) / "bundled_ffmpeg"
-        if os.path.isfile(p / "ffmpeg.exe") and os.path.isfile(p / "ffprobe.exe"):
+        if os.path.isfile(p / "ffmpeg.exe") or os.path.isfile(p / "ffmpeg"):
             return str(p)
+    return ""
+
+def _local_bundled_ffmpeg() -> str:
+    for folder in [
+        Path(__file__).resolve().parent / "bundled_ffmpeg",
+        Path("bundled_ffmpeg").resolve(),
+    ]:
+        if (folder / "ffmpeg.exe").is_file() or (folder / "ffmpeg").is_file():
+            return str(folder)
     return ""
 
 def _where(name: str) -> str:
@@ -56,12 +65,17 @@ def _where(name: str) -> str:
     return ""
 
 def _resolve_ffmpeg():
-    ff, fp = _where("ffmpeg"), _where("ffprobe")
-    if ff and fp:
+    # 1. Local bundled folder next to script
+    local_b = _local_bundled_ffmpeg()
+    if local_b:
+        return local_b, "bundled"
+
+    # 2. PATH via where.exe / which / shutil.which
+    ff = _where("ffmpeg") or shutil.which("ffmpeg")
+    if ff:
         return str(Path(ff).parent), "PATH"
-    ff2, fp2 = shutil.which("ffmpeg"), shutil.which("ffprobe")
-    if ff2 and fp2:
-        return str(Path(ff2).parent), "PATH"
+
+    # 3. Common install locations
     for folder in [
         r"C:\ffmpeg\bin", r"C:\Program Files\ffmpeg\bin",
         str(Path.home() / "ffmpeg" / "bin"),
@@ -69,23 +83,25 @@ def _resolve_ffmpeg():
         str(Path.home() / "AppData" / "Local" / "Microsoft" / "WinGet" / "Links"),
     ]:
         p = Path(folder)
-        if (os.path.isfile(p / "ffmpeg.exe") or os.path.isfile(p / "ffmpeg")) and \
-           (os.path.isfile(p / "ffprobe.exe") or os.path.isfile(p / "ffprobe")):
+        if (p / "ffmpeg.exe").is_file() or (p / "ffmpeg").is_file():
             return str(p), "local"
+
+    # 4. imageio-ffmpeg package
     try:
         import imageio_ffmpeg
         exe = imageio_ffmpeg.get_ffmpeg_exe()
         if exe and os.path.isfile(exe):
-            return None, "imageio-only"
+            return exe, "imageio-ffmpeg"
     except Exception:
         pass
+
     return None, None
 
 _bundled = _meipass_ffmpeg()
 _env_dir = os.environ.get("FFMPEG_HOME", "").strip()
 if _bundled:
     FFMPEG_DIR, FFMPEG_SRC = _bundled, "bundled"
-elif _env_dir:
+elif _env_dir and (os.path.isdir(_env_dir) or os.path.isfile(_env_dir)):
     FFMPEG_DIR, FFMPEG_SRC = _env_dir, "FFMPEG_HOME"
 else:
     FFMPEG_DIR, FFMPEG_SRC = _resolve_ffmpeg()
@@ -200,12 +216,17 @@ def _open_path(path: str):
         pass
 
 def _is_yt_url(text: str) -> bool:
-    """Fix #5 — proper URL guard using the existing helper."""
-    return any(h in text for h in [
-        "youtube.com/watch", "youtu.be/",
-        "youtube.com/playlist", "youtube.com/shorts",
-        "youtube.com/live",
-    ])
+    """Check if the text is a valid YouTube or video URL."""
+    text = text.strip()
+    if not text:
+        return False
+    yt_patterns = [
+        "youtube.com/watch", "youtu.be/", "youtube.com/playlist",
+        "youtube.com/shorts", "youtube.com/live", "youtube.com/@",
+        "youtube.com/channel/", "youtube.com/c/", "youtube.com/v/",
+        "youtube.com/embed/", "music.youtube.com", "m.youtube.com",
+    ]
+    return any(p in text.lower() for p in yt_patterns) or text.startswith(("http://", "https://"))
 
 def _extract_available_formats(info: dict) -> list:
     """
@@ -227,8 +248,8 @@ def _extract_available_formats(info: dict) -> list:
         if h in label_map:
             result.append({
                 "label":     label_map[h],
-                "fmt_value": (f"bestvideo[height<={h}][ext=mp4]+bestaudio"
-                              f"/bestvideo[height<={h}]+bestaudio/best[height<={h}]"),
+                "fmt_value": (f"bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]"
+                              f"/bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"),
                 "fmt_type":  "video",
             })
     for bps in ["320", "192", "128"]:
@@ -241,18 +262,12 @@ def _extract_available_formats(info: dict) -> list:
 # ── Workers ───────────────────────────────────────────────────────────────────
 
 class FormatFetchWorker(QThread):
-    """
-    Fix #6, #10 — single worker replaces the old dual MetadataWorker pattern.
-    One flat fetch detects playlists cheaply; single videos already return
-    full format lists from that same call. Playlists do one extra fetch on
-    the first entry to discover available qualities.
-    """
     sig_result = pyqtSignal(dict)
     sig_error  = pyqtSignal(str)
 
     def __init__(self, url: str):
         super().__init__()
-        self.url   = url
+        self.url   = url.strip()
         self._stop = False
 
     def cancel(self): self._stop = True
@@ -261,34 +276,43 @@ class FormatFetchWorker(QThread):
         flat_opts = {"quiet": True, "no_warnings": True,
                      "skip_download": True, "extract_flat": "in_playlist"}
         full_opts = {"quiet": True, "no_warnings": True, "skip_download": True}
+        if FFMPEG_DIR:
+            flat_opts["ffmpeg_location"] = FFMPEG_DIR
+            full_opts["ffmpeg_location"] = FFMPEG_DIR
 
         try:
             with yt_dlp.YoutubeDL(flat_opts) as ydl:
                 info = ydl.extract_info(self.url, download=False)
         except Exception as e:
-            self.sig_error.emit(str(e)[:120])
+            m = str(e)
+            if "ERROR:" in m:
+                m = m.split("ERROR:")[-1].strip()
+            self.sig_error.emit(m[:120])
             return
 
-        if self._stop:
+        if self._stop or not info:
             return
 
         is_playlist = info.get("_type") == "playlist"
 
         if is_playlist:
-            entries = [
-                {
-                    "url":   e.get("url", ""),
-                    "title": e.get("title", ""),
-                    # Fix #12 — carry thumbnail URLs for every playlist entry
-                    "thumbnail": (
-                        (e.get("thumbnails") or [{}])[-1].get("url", "")
-                        or e.get("thumbnail", "")
-                    ),
-                }
-                for e in (info.get("entries") or [])
-                if e and e.get("url")
-            ]
-            # Fetch one full entry to enumerate real available qualities
+            raw_entries = info.get("entries") or []
+            entries = []
+            for e in raw_entries:
+                if not e:
+                    continue
+                u = e.get("url") or ""
+                vid_id = e.get("id") or ""
+                if not u.startswith("http") and vid_id:
+                    u = f"https://www.youtube.com/watch?v={vid_id}"
+                if u:
+                    thumb = (e.get("thumbnails") or [{}])[-1].get("url", "") or e.get("thumbnail", "")
+                    entries.append({
+                        "url": u,
+                        "title": e.get("title", "Video"),
+                        "thumbnail": thumb,
+                    })
+
             sample_url = entries[0]["url"] if entries else self.url
             try:
                 with yt_dlp.YoutubeDL(full_opts) as ydl:
@@ -297,21 +321,22 @@ class FormatFetchWorker(QThread):
             except Exception:
                 avail = _extract_available_formats({})
 
+            thumb = (info.get("thumbnails") or [{}])[-1].get("url", "") or info.get("thumbnail", "")
             self.sig_result.emit({
                 "title":             info.get("title", "Playlist"),
                 "duration":          0,
-                "thumbnail":         info.get("thumbnail", ""),
+                "thumbnail":         thumb,
                 "is_playlist":       True,
                 "entries":           entries,
                 "available_formats": avail,
             })
         else:
-            # For a non-playlist URL, extract_flat is a no-op — full info returned
             avail = _extract_available_formats(info)
+            thumb = (info.get("thumbnails") or [{}])[-1].get("url", "") or info.get("thumbnail", "")
             self.sig_result.emit({
                 "title":             info.get("title", "Unknown"),
                 "duration":          info.get("duration", 0),
-                "thumbnail":         info.get("thumbnail", ""),
+                "thumbnail":         thumb,
                 "is_playlist":       False,
                 "entries":           [],
                 "available_formats": avail,
@@ -323,12 +348,14 @@ class ThumbnailWorker(QThread):
 
     def __init__(self, url: str):
         super().__init__()
-        self.url = url
+        self.url = url.strip()
 
     def run(self):
+        if not self.url or not self.url.startswith("http"):
+            return
         try:
             req = urllib.request.Request(
-                self.url, headers={"User-Agent": "Mozilla/5.0"})
+                self.url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
             with urllib.request.urlopen(req, timeout=8) as r:
                 self.sig_data.emit(r.read())
         except Exception:
@@ -341,10 +368,10 @@ class DownloadWorker(QThread):
 
     def __init__(self, url, fmt_value, fmt_type, out_dir, subtitles=False):
         super().__init__()
-        self.url       = url
+        self.url       = url.strip()
         self.fmt_value = fmt_value
         self.fmt_type  = fmt_type
-        self.out_dir   = out_dir
+        self.out_dir   = str(out_dir)
         self.subtitles = subtitles
         self._stop     = False
 
@@ -354,16 +381,17 @@ class DownloadWorker(QThread):
         is_audio = self.fmt_type.startswith("audio")
         bitrate  = self.fmt_type.split("-")[1] if is_audio else "192"
 
-        # Fix #9 — explicit warning instead of silent format downgrade
+        os.makedirs(self.out_dir, exist_ok=True)
+
         if FFMPEG_DIR is None:
             if is_audio:
                 self.sig_done.emit(
                     False,
                     "MP3 export requires ffmpeg. Set the path in the footer.")
                 return
-            fmt = "best"
+            fmt = "bestvideo+bestaudio/best"
             self.sig_progress.emit(
-                0, "⚠ ffmpeg missing — using best available stream", "")
+                0, "⚠ ffmpeg missing — downloading best available stream", "")
         else:
             fmt = self.fmt_value
 
@@ -390,15 +418,18 @@ class DownloadWorker(QThread):
             "progress_hooks":      [hook],
             "postprocessors":      pp,
             "merge_output_format": "mp4" if (not is_audio and FFMPEG_DIR) else None,
+            "windowsfilenames":    True,
+            "noplaylist":          True,
             "quiet":               True,
             "no_warnings":         True,
         }
         if FFMPEG_DIR:
             opts["ffmpeg_location"] = FFMPEG_DIR
         if self.subtitles and not is_audio:
-            opts["writesubtitles"]  = True
-            opts["subtitlesformat"] = "srt/vtt"
-            opts["subtitleslangs"]  = ["en", "en-orig"]
+            opts["writesubtitles"]     = True
+            opts["writeautomaticsub"]  = True
+            opts["subtitlesformat"]    = "srt/vtt/best"
+            opts["subtitleslangs"]     = ["en", "en-orig", "en-US", "en-GB"]
 
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -406,7 +437,11 @@ class DownloadWorker(QThread):
             self.sig_done.emit(True, "")
         except Exception as e:
             m = str(e)
-            self.sig_done.emit(False, "Cancelled" if "Cancelled" in m else m[:100])
+            if "Cancelled" in m:
+                m = "Cancelled"
+            elif "ERROR:" in m:
+                m = m.split("ERROR:")[-1].strip()
+            self.sig_done.emit(False, m[:120])
 
 
 # ── Download Manager ──────────────────────────────────────────────────────────
@@ -435,12 +470,18 @@ class DownloadManager(QObject):
 
         if self._active < self._limit:
             self._active += 1
+            row.set_status("downloading")
             worker.start()
         else:
-            # Fix #11 — show queue position immediately on enqueue
             pos = len(self._pending) + 1
             row.set_status("waiting", f"#{pos} in queue")
             self._pending.append((row, worker, on_done_cb))
+
+    def remove(self, row):
+        """Safely remove a row from pending queue if it's waiting."""
+        self._pending = [item for item in self._pending if item[0] is not row]
+        for i, (pending_row, _w, _cb) in enumerate(self._pending):
+            pending_row.set_status("waiting", f"#{i + 1} in queue")
 
     def _flush(self):
         while self._active < self._limit and self._pending:
@@ -448,12 +489,10 @@ class DownloadManager(QObject):
             self._active += 1
             row.set_status("downloading")
             worker.start()
-        # Rewrite positions for everything still waiting
         for i, (pending_row, _w, _cb) in enumerate(self._pending):
             pending_row.set_status("waiting", f"#{i + 1} in queue")
 
     def cancel_all(self, active_workers: list | None = None):
-        """Fix #13 — cancel pending queue AND optionally active workers."""
         for row, worker, _ in self._pending:
             worker.cancel()
             row.set_status("cancelled")
@@ -1089,7 +1128,7 @@ class Studio(QMainWindow):
         btn_paste.setFixedSize(68, 46)
         btn_paste.clicked.connect(self._paste)
         # Label reflects new fetch-first flow
-        self.btn_dl = CyanButton("↓  Fetch & Queue")
+        self.btn_dl = CyanButton("↓  Fetch && Queue")
         self.btn_dl.setFixedSize(148, 46)
         self.btn_dl.clicked.connect(self._add)
         ur.addWidget(self._clipboard_dot)
@@ -1196,9 +1235,8 @@ class Studio(QMainWindow):
         hl = QHBoxLayout(bar); hl.setContentsMargins(22, 0, 22, 0); hl.setSpacing(7)
 
         if FFMPEG_DIR is not None:
-            dc, msg = SUCCESS, f"ffmpeg via {FFMPEG_SRC}  ·  {FFMPEG_DIR}"
-        elif FFMPEG_SRC == "imageio-only":
-            dc, msg = WARN, "imageio-ffmpeg found but ffprobe missing. Set path below."
+            disp_path = Path(FFMPEG_DIR).name if os.path.isfile(FFMPEG_DIR) else FFMPEG_DIR
+            dc, msg = SUCCESS, f"ffmpeg via {FFMPEG_SRC}  ·  {disp_path}"
         else:
             dc, msg = WARN, "ffmpeg not found. Set path below or add to PATH."
 
@@ -1524,6 +1562,9 @@ class Studio(QMainWindow):
                 QSystemTrayIcon.MessageIcon.NoIcon, 3000)
 
     def _remove(self, row: Row):
+        # Remove from pending queue in manager if present
+        self._manager.remove(row)
+
         # Cancel any in-flight workers for this row
         for store in (self._dl_wk, self._fmt_wk, self._thumb_wk):
             w = store.pop(row.idx, None)   # Fix #3
@@ -1608,15 +1649,12 @@ class Studio(QMainWindow):
         folder = field.text().strip().strip('"')
         if not folder: return
         p      = Path(folder)
-        has_ff = os.path.isfile(p / "ffmpeg.exe") or os.path.isfile(p / "ffmpeg")
-        has_fp = os.path.isfile(p / "ffprobe.exe") or os.path.isfile(p / "ffprobe")
-        if has_ff and has_fp:
-            FFMPEG_DIR = folder; FFMPEG_SRC = "manual"
+        has_ff = (p.is_dir() and ((p / "ffmpeg.exe").is_file() or (p / "ffmpeg").is_file())) or (p.is_file() and ("ffmpeg" in p.name.lower()))
+        if has_ff:
+            FFMPEG_DIR = str(p); FFMPEG_SRC = "manual"
+            disp = p.name if p.is_file() else str(p)
             self._dot.setStyleSheet(f"color: {SUCCESS}; font-size: 9px;")
-            self._lbl_ff.setText(f"ffmpeg via manual  ·  {FFMPEG_DIR}")
-        elif has_ff:
-            self._dot.setStyleSheet(f"color: {WARN}; font-size: 9px;")
-            self._lbl_ff.setText("ffprobe.exe not found — needs both ffmpeg + ffprobe.")
+            self._lbl_ff.setText(f"ffmpeg via manual  ·  {disp}")
         else:
             self._dot.setStyleSheet(f"color: {ERROR}; font-size: 9px;")
             self._lbl_ff.setText("Path not found or ffmpeg.exe missing")
